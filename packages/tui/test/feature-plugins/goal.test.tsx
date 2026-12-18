@@ -6,6 +6,8 @@ import { ConfigProvider } from "../../src/config"
 import { Keymap } from "../../src/context/keymap"
 import { ThemeProvider } from "../../src/context/theme"
 import { GoalDialog } from "../../src/feature-plugins/prompt/goal"
+import { groupGoalSections } from "../../src/feature-plugins/prompt/goal-results"
+import { Goal } from "@opencode/schema/goal"
 import { DialogProvider, useDialog } from "../../src/ui/dialog"
 import { ToastProvider } from "../../src/ui/toast"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
@@ -124,3 +126,31 @@ test.each([
     }
   },
 )
+
+test("orders changed goals first, other non-met goals next, and met goals last", () => {
+  const entry = (sessionID: string, status: Goal.Status, id = sessionID): Goal.Entry => ({
+    sessionID,
+    sessionTitle: sessionID,
+    projectID: "project-1",
+    location: { directory: "/project" },
+    goal: {
+      id,
+      objective: `Objective ${id}`,
+      status,
+      rounds: 0,
+      maxRounds: Number.MAX_SAFE_INTEGER,
+      boot: "boot",
+      updatedAt: 0,
+    },
+  })
+  const sections = groupGoalSections(
+    [entry("met", "complete"), entry("other", "paused"), entry("changed", "paused")],
+    [{ id: "project-1", canonical: "/project" }],
+    ["changed"],
+  )
+  expect(sections.map((section) => [section.kind, section.groups.flatMap((group) => group.entries.map((item) => item.sessionID))])).toEqual([
+    ["changed", ["changed"]],
+    ["other", ["other"]],
+    ["met", ["met"]],
+  ])
+})

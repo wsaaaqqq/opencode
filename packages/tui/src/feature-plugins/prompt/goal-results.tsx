@@ -23,6 +23,8 @@ type GoalGroup = {
 
 const statusOrder = { active: 0, paused: 1, complete: 2 } as const
 
+type GoalSection = { kind: "changed" | "other" | "met"; title: string; groups: GoalGroup[] }
+
 export function groupGoalEntries(goals: readonly Goal.Entry[], projects: readonly ProjectInfo[]): GoalGroup[] {
   const projectsByID = new Map(projects.map((project) => [project.id, project]))
   const groups = new Map<string, GoalGroup>()
@@ -49,6 +51,29 @@ export function groupGoalEntries(goals: readonly Goal.Entry[], projects: readonl
         projectName(right.project, right.directory) ?? right.directory,
       ),
     )
+}
+
+export function groupGoalSections(
+  goals: readonly Goal.Entry[],
+  projects: readonly ProjectInfo[],
+  changedIDs: readonly string[],
+): GoalSection[] {
+  const changed = new Set(changedIDs)
+  const targets = {
+    changed: [] as Goal.Entry[],
+    other: [] as Goal.Entry[],
+    met: [] as Goal.Entry[],
+  }
+  for (const entry of goals) {
+    if (entry.goal.status === "complete") targets.met.push(entry)
+    else if (changed.has(entry.goal.id)) targets.changed.push(entry)
+    else targets.other.push(entry)
+  }
+  return [
+    { kind: "changed" as const, title: "Changed", groups: groupGoalEntries(targets.changed, projects) },
+    { kind: "other" as const, title: "Other non-met", groups: groupGoalEntries(targets.other, projects) },
+    { kind: "met" as const, title: "Met", groups: groupGoalEntries(targets.met, projects) },
+  ]
 }
 
 function statusLabel(goal: Goal.State) {
@@ -95,7 +120,7 @@ export default Plugin.define({
         {
           id: "session.goal.pause-all",
           title: "Pause all goals",
-          description: "Pause every active goal across sessions",
+          description: "Pause every non-met goal across sessions",
           group: "Session",
           palette: true,
           slash: { name: "goal-pause-all", arguments: true },
@@ -104,7 +129,7 @@ export default Plugin.define({
         {
           id: "session.goal.resume-all",
           title: "Resume all paused goals",
-          description: "Resume goals paused by /goal-pause-all",
+          description: "Resume every non-met goal across sessions",
           group: "Session",
           palette: true,
           slash: { name: "goal-resume-all", arguments: true },
@@ -134,16 +159,14 @@ function GoalResultsDialog(props: {
   const [selected, setSelected] = createSignal(0)
   const [scroll, setScroll] = createSignal<ScrollBoxRenderable>()
   const rowNodes = new Map<number, BoxRenderable>()
-  const groups = createMemo(() => groupGoalEntries(props.result.goals, props.projects))
-  const rows = createMemo(() => groups().flatMap((group) => group.entries))
+  const sections = createMemo(() => groupGoalSections(props.result.goals, props.projects, props.result.changed))
+  const rows = createMemo(() => sections().flatMap((section) => section.groups.flatMap((group) => group.entries)))
   const changed = createMemo(() => new Set(props.result.changed))
   const command = () => (props.action === "paused" ? "/goal-pause-all" : "/goal-resume-all")
   const headline = () => {
     if (props.result.changed.length > 0)
       return `${props.action === "paused" ? "Paused" : "Resumed"} ${countLabel(props.result.changed.length, "goal")}`
-    return props.action === "paused"
-      ? "No active goals to pause"
-      : "No goals paused by /goal-pause-all to resume"
+    return props.action === "paused" ? "No active goals to pause" : "No paused goals to resume"
   }
   const counts = () => {
     const goals = props.result.goals
@@ -212,6 +235,14 @@ function GoalResultsDialog(props: {
     { title: "open", key: "enter", onTrigger: openSelected },
     { title: "close", key: "esc" },
   ]
+  const sectionColor = (kind: GoalSection["kind"]) =>
+    kind === "changed"
+      ? theme.text.feedback.info.base
+      : kind === "met"
+        ? theme.text.feedback.success.base
+        : theme.text.muted
+  const sectionCount = (section: GoalSection) =>
+    section.groups.reduce((count, group) => count + group.entries.length, 0)
 
   return (
     <DialogLayout
@@ -247,68 +278,76 @@ function GoalResultsDialog(props: {
           scrollAcceleration={getScrollAcceleration(config)}
         >
           <box paddingLeft={DIALOG_INSET} paddingRight={DIALOG_INSET} paddingTop={1} paddingBottom={1} gap={1}>
-            <Show
-              when={groups().length > 0}
-              fallback={<text fg={theme.text.muted}>No goals are set.</text>}
-            >
-              <For each={groups()}>
-                {(group) => (
-                  <box flexDirection="column" gap={0}>
-                    <text fg={theme.text.muted} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
-                      {projectName(group.project, group.directory)}
-                    </text>
-                    <For each={group.entries}>
-                      {(entry) => {
-                        const index = rowIndex(entry)
-                        const active = () => selected() === index
-                        const isChanged = () => changed().has(entry.goal.id)
-                        return (
-                          <box
-                            ref={setRowNode(index)}
-                            flexDirection="column"
-                            paddingLeft={1}
-                            paddingRight={1}
-                            backgroundColor={active() ? theme.background.raised.base : undefined}
-                            onMouseUp={() => {
-                              setSelected(index)
-                              open(entry)
-                            }}
-                          >
-                            <box flexDirection="row" gap={1}>
-                              <text fg={active() ? theme.text.base : theme.text.muted} width={1}>
-                                {active() ? "▸" : " "}
-                              </text>
-                              <text fg={goalColor(theme, entry.goal)} wrapMode="none">
-                                {statusLabel(entry.goal)}
-                              </text>
-                              <text fg={theme.text.base} wrapMode="none" flexGrow={1} truncate>
-                                {entry.sessionTitle}
-                              </text>
-                              <Show when={isChanged()}>
-                                <text fg={theme.text.feedback.info.base} wrapMode="none">
-                                  changed
-                                </text>
-                              </Show>
-                            </box>
-                            <box paddingLeft={2}>
-                              <text fg={theme.text.muted} wrapMode="word">
-                                {entry.goal.objective}
-                              </text>
-                            </box>
-                            <Show when={entry.goal.reason}>
-                              {(reason) => (
-                                <box paddingLeft={2}>
-                                  <text fg={theme.text.muted} wrapMode="word">
-                                    {reason()}
-                                  </text>
-                                </box>
-                              )}
-                            </Show>
+            <Show when={rows().length > 0} fallback={<text fg={theme.text.muted}>No goals are set.</text>}>
+              <For each={sections()}>
+                {(section) => (
+                  <Show when={section.groups.length > 0}>
+                    <box flexDirection="column" gap={0}>
+                      <text fg={sectionColor(section.kind)} attributes={TextAttributes.BOLD} wrapMode="none">
+                        {section.title} ({sectionCount(section)})
+                      </text>
+                      <For each={section.groups}>
+                        {(group) => (
+                          <box flexDirection="column" gap={0}>
+                            <text fg={theme.text.muted} attributes={TextAttributes.BOLD} wrapMode="none" truncate>
+                              {projectName(group.project, group.directory)}
+                            </text>
+                            <For each={group.entries}>
+                              {(entry) => {
+                                const index = rowIndex(entry)
+                                const active = () => selected() === index
+                                const isChanged = () => changed().has(entry.goal.id)
+                                return (
+                                  <box
+                                    ref={setRowNode(index)}
+                                    flexDirection="column"
+                                    paddingLeft={1}
+                                    paddingRight={1}
+                                    backgroundColor={active() ? theme.background.raised.base : undefined}
+                                    onMouseUp={() => {
+                                      setSelected(index)
+                                      open(entry)
+                                    }}
+                                  >
+                                    <box flexDirection="row" gap={1}>
+                                      <text fg={active() ? theme.text.base : theme.text.muted} width={1}>
+                                        {active() ? "▸" : " "}
+                                      </text>
+                                      <text fg={goalColor(theme, entry.goal)} wrapMode="none">
+                                        {statusLabel(entry.goal)}
+                                      </text>
+                                      <text fg={theme.text.base} wrapMode="none" flexGrow={1} truncate>
+                                        {entry.sessionTitle}
+                                      </text>
+                                      <Show when={isChanged()}>
+                                        <text fg={theme.text.feedback.info.base} wrapMode="none">
+                                          changed
+                                        </text>
+                                      </Show>
+                                    </box>
+                                    <box paddingLeft={2}>
+                                      <text fg={theme.text.muted} wrapMode="word">
+                                        {entry.goal.objective}
+                                      </text>
+                                    </box>
+                                    <Show when={entry.goal.reason}>
+                                      {(reason) => (
+                                        <box paddingLeft={2}>
+                                          <text fg={theme.text.muted} wrapMode="word">
+                                            {reason()}
+                                          </text>
+                                        </box>
+                                      )}
+                                    </Show>
+                                  </box>
+                                )
+                              }}
+                            </For>
                           </box>
-                        )
-                      }}
-                    </For>
-                  </box>
+                        )}
+                      </For>
+                    </box>
+                  </Show>
                 )}
               </For>
             </Show>

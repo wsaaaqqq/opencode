@@ -979,7 +979,7 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("pauses every active goal and resumes only the ones paused by /goal-pause-all", () =>
+  it.live("pauses every non-met goal and resumes every non-met goal while leaving met goals alone", () =>
     Effect.gen(function* () {
       const sessions = yield* Session.Service
       const first = yield* project()
@@ -991,9 +991,11 @@ describe("goal plugin", () => {
       })
       const legacy = yield* project()
       const restarted = yield* project()
+      const met = yield* project()
       const firstGoal = yield* startGoal(first.id, false, "global-a")
       const secondGoal = yield* startGoal(second.id, false, "global-b")
       const restartedGoal = yield* startGoal(restarted.id, false, "global-c")
+      const legacyGoal = yield* startGoal(legacy.id, false, "global-legacy")
       yield* setGoal(restarted.id, {
         ...restartedGoal,
         status: "paused",
@@ -1001,12 +1003,20 @@ describe("goal plugin", () => {
         updatedAt: restartedGoal.updatedAt + 1,
       })
       yield* setGoal(legacy.id, {
-        id: "goal-legacy-paused",
-        objective: "Already paused for another reason",
+        ...legacyGoal,
         status: "paused",
-        reason: "The server restarted while the goal was active",
-        rounds: 2,
+        reason: "Reached the limit of 50 rounds",
+        rounds: 50,
         maxRounds: 50,
+        updatedAt: legacyGoal.updatedAt + 1,
+      })
+      yield* setGoal(met.id, {
+        id: "goal-met",
+        objective: "Already finished",
+        status: "complete",
+        reason: "Done",
+        rounds: 2,
+        maxRounds: GoalPlugin.MAX_ROUNDS,
         boot: "an-earlier-process",
         updatedAt: 0,
       })
@@ -1014,18 +1024,17 @@ describe("goal plugin", () => {
       yield* sessions.command({ sessionID: first.id, command: "goal-pause-all", text: "" })
       expect(yield* goal(first.id)).toMatchObject({ status: "paused", reason: "Paused by the user (/goal-pause-all)" })
       expect(yield* goal(second.id)).toMatchObject({ status: "paused", reason: "Paused by the user (/goal-pause-all)" })
-      expect(yield* goal(legacy.id)).toMatchObject({
+      expect(yield* goal(restarted.id)).toMatchObject({
         status: "paused",
         reason: "The server restarted while the goal was active",
-        rounds: 2,
       })
-      expect(yield* pausedAll()).toEqual(
-        expect.arrayContaining([
-          { sessionID: first.id, goalID: firstGoal.id },
-          { sessionID: second.id, goalID: secondGoal.id },
-        ]),
-      )
-      expect(yield* pausedAll()).toHaveLength(2)
+      expect(yield* goal(legacy.id)).toMatchObject({
+        status: "paused",
+        reason: "Reached the limit of 50 rounds",
+        rounds: 50,
+        maxRounds: 50,
+      })
+      expect(yield* goal(met.id)).toMatchObject({ status: "complete", reason: "Done" })
 
       yield* serve((request) =>
         isReview(request)
@@ -1033,36 +1042,28 @@ describe("goal plugin", () => {
           : TestLLM.text("Testing.", "work"),
       )
       yield* sessions.command({ sessionID: first.id, command: "goal-resume-all", text: "" })
-      expect(yield* goal(first.id)).toMatchObject({
-        id: firstGoal.id,
-        status: "active",
-        rounds: 1,
-        maxRounds: GoalPlugin.MAX_ROUNDS,
-      })
-      expect(yield* goal(second.id)).toMatchObject({
-        id: secondGoal.id,
-        status: "active",
-        rounds: 1,
-        maxRounds: GoalPlugin.MAX_ROUNDS,
-      })
-      expect(yield* goal(restarted.id)).toMatchObject({
-        id: restartedGoal.id,
-        status: "active",
-        rounds: 1,
-        maxRounds: GoalPlugin.MAX_ROUNDS,
-      })
-      expect(yield* goal(legacy.id)).toMatchObject({
-        status: "paused",
-        reason: "The server restarted while the goal was active",
-        rounds: 2,
-      })
-      expect(yield* pausedAll()).toEqual([])
+      for (const [sessionID, goalID] of [
+        [first.id, firstGoal.id],
+        [second.id, secondGoal.id],
+        [restarted.id, restartedGoal.id],
+        [legacy.id, legacyGoal.id],
+      ] as const) {
+        expect(yield* goal(sessionID)).toMatchObject({
+          id: goalID,
+          status: "active",
+          rounds: 1,
+          maxRounds: GoalPlugin.MAX_ROUNDS,
+        })
+      }
+      expect(yield* goal(met.id)).toMatchObject({ status: "complete", reason: "Done", rounds: 2 })
       yield* sessions.wait(first.id)
       yield* sessions.wait(second.id)
       yield* sessions.wait(restarted.id)
-      expect(yield* goal(first.id)).toMatchObject({ status: "active", rounds: 1 })
-      expect(yield* goal(second.id)).toMatchObject({ status: "active", rounds: 1 })
-      expect(yield* goal(restarted.id)).toMatchObject({ status: "active", rounds: 1 })
+      yield* sessions.wait(legacy.id)
+      for (const sessionID of [first.id, second.id, restarted.id, legacy.id]) {
+        expect(yield* goal(sessionID)).toMatchObject({ status: "active", rounds: 1 })
+      }
+      expect(yield* goal(met.id)).toMatchObject({ status: "complete" })
     }),
   )
 })
@@ -1168,21 +1169,11 @@ const reminders = (sessionID: Session.ID) =>
 // The goal plugin's own storage, as the plugin host hands it to the plugin.
 const goals = KV.Service.use((kv) => Effect.succeed(PluginHost.storage(kv, GoalPlugin.Plugin.id)))
 const decodeGoal = Schema.decodeUnknownOption(Goal.State)
-const decodePausedAll = Schema.decodeUnknownOption(
-  Schema.Array(Schema.Struct({ sessionID: Schema.String, goalID: Schema.String })),
-)
 
 function goal(sessionID: Session.ID) {
   return goals.pipe(
     Effect.flatMap((storage) => storage.get(`session:${sessionID}`)),
     Effect.map((value) => Option.getOrUndefined(decodeGoal(value))),
-  )
-}
-
-function pausedAll() {
-  return goals.pipe(
-    Effect.flatMap((storage) => storage.get("paused-all")),
-    Effect.map((value) => (value === undefined ? [] : (Option.getOrUndefined(decodePausedAll(value)) ?? []))),
   )
 }
 
