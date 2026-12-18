@@ -14,7 +14,8 @@ import KICKOFF from "./goal/kickoff.txt"
 import REMINDER from "./goal/reminder.txt"
 
 export const MAX_OBJECTIVE = 4_000
-export const MAX_ROUNDS = 50
+// Maximum exact integer for a JavaScript number; rounds increment by one, so this is effectively unlimited.
+export const MAX_ROUNDS = Number.MAX_SAFE_INTEGER
 export const MAX_STALLS = 3
 /** How long an active goal may sit idle, waiting on background work that never reports, before it pauses. */
 export const WAIT_LIMIT = Duration.minutes(30)
@@ -377,7 +378,8 @@ export const Plugin = define({
                 status: "active",
                 // The resume continuation is the first round of the new budget.
                 rounds: 1,
-                maxRounds: goal.maxRounds,
+                // Resumed goals pick up the current limit, including goals saved with the old 50-round default.
+                maxRounds: MAX_ROUNDS,
                 boot: boot(),
                 updatedAt: yield* Clock.currentTimeMillis,
               }

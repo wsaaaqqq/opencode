@@ -80,6 +80,7 @@ describe("goal plugin", () => {
         status: "complete",
         reason: "All 12 tests pass.",
         rounds: 1,
+        maxRounds: Number.MAX_SAFE_INTEGER,
       })
       const messages = yield* sessions.messages({ sessionID: session.id, order: "asc" })
       // The kickoff is a notice, so timelines show the objective rather than the whole template.
@@ -510,14 +511,22 @@ describe("goal plugin", () => {
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Update the changelog" })
       yield* sessions.wait(session.id)
-      expect(yield* goal(session.id)).toMatchObject({ status: "paused", reason: "The user asked to stop for now." })
+      expect(yield* goal(session.id)).toMatchObject({
+        status: "paused",
+        reason: "The user asked to stop for now.",
+        maxRounds: GoalPlugin.MAX_ROUNDS,
+      })
       const paused = yield* sessions
         .command({ sessionID: session.id, command: "goal", text: "pause" })
         .pipe(Effect.exit)
       expect(paused._tag).toBe("Failure")
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "Resume" })
-      expect(yield* goal(session.id)).toMatchObject({ status: "active", rounds: 1 })
+      expect(yield* goal(session.id)).toMatchObject({
+        status: "active",
+        rounds: 1,
+        maxRounds: GoalPlugin.MAX_ROUNDS,
+      })
       yield* sessions.wait(session.id)
       expect(yield* goal(session.id)).toMatchObject({ status: "complete", rounds: 1 })
       const resumed = (yield* sessions.messages({ sessionID: session.id, order: "asc" })).filter(
@@ -530,6 +539,33 @@ describe("goal plugin", () => {
 
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "clear" })
       expect(yield* goal(session.id)).toBeUndefined()
+    }),
+  )
+
+  it.live("resumes a goal saved with the old round limit using the current one", () =>
+    Effect.gen(function* () {
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      yield* setGoal(session.id, {
+        id: "goal-legacy-limit",
+        objective: "Finish the migration",
+        status: "paused",
+        reason: "Paused by the user",
+        rounds: 2,
+        maxRounds: 50,
+        boot: "an-earlier-process",
+        updatedAt: 0,
+      })
+      yield* serve(reviewer('{"verdict":"done","reason":"The migration is finished."}').respond)
+
+      yield* sessions.command({ sessionID: session.id, command: "goal", text: "resume" })
+      expect(yield* goal(session.id)).toMatchObject({
+        status: "active",
+        rounds: 1,
+        maxRounds: GoalPlugin.MAX_ROUNDS,
+      })
+      yield* sessions.wait(session.id)
+      expect(yield* goal(session.id)).toMatchObject({ status: "complete" })
     }),
   )
 })
