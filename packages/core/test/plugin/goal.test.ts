@@ -990,8 +990,16 @@ describe("goal plugin", () => {
         model,
       })
       const legacy = yield* project()
+      const restarted = yield* project()
       const firstGoal = yield* startGoal(first.id, false, "global-a")
       const secondGoal = yield* startGoal(second.id, false, "global-b")
+      const restartedGoal = yield* startGoal(restarted.id, false, "global-c")
+      yield* setGoal(restarted.id, {
+        ...restartedGoal,
+        status: "paused",
+        reason: "The server restarted while the goal was active",
+        updatedAt: restartedGoal.updatedAt + 1,
+      })
       yield* setGoal(legacy.id, {
         id: "goal-legacy-paused",
         objective: "Already paused for another reason",
@@ -1037,6 +1045,12 @@ describe("goal plugin", () => {
         rounds: 1,
         maxRounds: GoalPlugin.MAX_ROUNDS,
       })
+      expect(yield* goal(restarted.id)).toMatchObject({
+        id: restartedGoal.id,
+        status: "active",
+        rounds: 1,
+        maxRounds: GoalPlugin.MAX_ROUNDS,
+      })
       expect(yield* goal(legacy.id)).toMatchObject({
         status: "paused",
         reason: "The server restarted while the goal was active",
@@ -1045,8 +1059,10 @@ describe("goal plugin", () => {
       expect(yield* pausedAll()).toEqual([])
       yield* sessions.wait(first.id)
       yield* sessions.wait(second.id)
+      yield* sessions.wait(restarted.id)
       expect(yield* goal(first.id)).toMatchObject({ status: "active", rounds: 1 })
       expect(yield* goal(second.id)).toMatchObject({ status: "active", rounds: 1 })
+      expect(yield* goal(restarted.id)).toMatchObject({ status: "active", rounds: 1 })
     }),
   )
 })

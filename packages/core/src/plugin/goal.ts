@@ -43,6 +43,7 @@ const PREFIX = "session:"
 // Goals paused by `/goal-pause-all`; `/goal-resume-all` restores only these.
 const PAUSED_ALL = "paused-all"
 const PAUSED_ALL_REASON = "Paused by the user (/goal-pause-all)"
+const RESTART_REASON = "The server restarted while the goal was active"
 
 const Verdict = Schema.Struct({
   verdict: Schema.Literals(["done", "continue", "blocked", "paused", "wait"]),
@@ -157,8 +158,21 @@ export const Plugin = define({
 
     const resumeAll: () => Effect.Effect<Goal.BatchResult, unknown> = Effect.fn("GoalPlugin.resumeAll")(function* () {
       const tracked = yield* readPausedAll()
+      const candidates = new Map(tracked.map((entry) => [`${entry.sessionID}:${entry.goalID}`, entry]))
+      // A server restart pauses goals that were still active. Let a global resume recover those unlimited-round
+      // goals too, while leaving older goals saved with the previous 50-round limit for an explicit resume.
+      for (const entry of yield* allGoals()) {
+        if (
+          entry.goal.status !== "paused" ||
+          entry.goal.reason !== RESTART_REASON ||
+          entry.goal.maxRounds !== MAX_ROUNDS
+        )
+          continue
+        const key = `${entry.sessionID}:${entry.goal.id}`
+        if (!candidates.has(key)) candidates.set(key, { sessionID: entry.sessionID, goalID: entry.goal.id })
+      }
       const resumed = yield* Effect.forEach(
-        tracked,
+        [...candidates.values()],
         (entry) =>
           locks.withLock(Session.ID.make(entry.sessionID))(
             Effect.gen(function* () {
@@ -306,7 +320,7 @@ export const Plugin = define({
       const goal = yield* snapshot(sessionID)
       if (goal?.status !== "active") return
       if (goal.boot !== boot())
-        return yield* settle(sessionID, goal, "paused", "The server restarted while the goal was active")
+        return yield* settle(sessionID, goal, "paused", RESTART_REASON)
       // The Session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then. A
       // grandchild reports to its own parent, so it would never wake this Session.
       if (
@@ -513,7 +527,7 @@ export const Plugin = define({
             if (Option.isNone(session)) return yield* ctx.storage.remove(entry.key)
             const goal = Option.getOrUndefined(decodeState(entry.value))
             if (goal?.status !== "active" || goal.boot === boot()) return
-            yield* settle(session.value.id, goal, "paused", "The server restarted while the goal was active")
+            yield* settle(session.value.id, goal, "paused", RESTART_REASON)
           }),
         { discard: true },
       )
