@@ -34,8 +34,15 @@ const boot = () => (processBoot ??= crypto.randomUUID())
 const locks = KeyedMutex.makeUnsafe<Session.ID>()
 type State = Goal.State
 const decodeState = Schema.decodeUnknownOption(Goal.State)
+type PausedAllEntry = { sessionID: string; goalID: string }
+const decodePausedAll = Schema.decodeUnknownOption(
+  Schema.Array(Schema.Struct({ sessionID: Schema.String, goalID: Schema.String })),
+)
 // Storage key prefix of a Session's goal. Plugin storage is the plugin's own, so children and forks start without one.
 const PREFIX = "session:"
+// Goals paused by `/goal-pause-all`; `/goal-resume-all` restores only these.
+const PAUSED_ALL = "paused-all"
+const PAUSED_ALL_REASON = "Paused by the user (/goal-pause-all)"
 
 const Verdict = Schema.Struct({
   verdict: Schema.Literals(["done", "continue", "blocked", "paused", "wait"]),
@@ -91,6 +98,80 @@ export const Plugin = define({
       reason: string,
     ) {
       yield* replace(sessionID, goal, { ...goal, status, reason, updatedAt: yield* updatedAt(goal) })
+    })
+
+    const readPausedAll = Effect.fn("GoalPlugin.readPausedAll")(function* () {
+      const stored = yield* ctx.storage.get(PAUSED_ALL)
+      if (stored === undefined) return []
+      return Option.getOrUndefined(decodePausedAll(stored)) ?? []
+    })
+
+    const allGoals = Effect.fn("GoalPlugin.allGoals")(function* () {
+      const stored = yield* KV.scanAll(ctx.storage, PREFIX, 100)
+      return stored.flatMap((entry) => {
+        const goal = Option.getOrUndefined(decodeState(entry.value))
+        return goal ? [{ sessionID: Session.ID.make(entry.key.slice(PREFIX.length)), goal }] : []
+      })
+    })
+
+    const pauseAll = Effect.fn("GoalPlugin.pauseAll")(function* () {
+      const paused = yield* Effect.forEach(
+        yield* allGoals(),
+        ({ sessionID, goal }) =>
+          goal.status !== "active"
+            ? Effect.succeed(undefined)
+            : Effect.gen(function* () {
+                const replaced = yield* replace(sessionID, goal, {
+                  ...goal,
+                  status: "paused",
+                  reason: PAUSED_ALL_REASON,
+                  updatedAt: yield* updatedAt(goal),
+                })
+                return replaced ? { sessionID: String(sessionID), goalID: goal.id } : undefined
+              }),
+        { concurrency: 1 },
+      ).pipe(Effect.map((entries) => entries.filter((entry): entry is PausedAllEntry => entry !== undefined)))
+      if (paused.length === 0) return yield* Effect.fail(new Error("No active goals to pause."))
+      const tracked = new Map((yield* readPausedAll()).map((entry) => [`${entry.sessionID}:${entry.goalID}`, entry]))
+      paused.forEach((entry) => tracked.set(`${entry.sessionID}:${entry.goalID}`, entry))
+      yield* ctx.storage.set(PAUSED_ALL, [...tracked.values()])
+    })
+
+    const resumeAll = Effect.fn("GoalPlugin.resumeAll")(function* () {
+      const tracked = yield* readPausedAll()
+      if (tracked.length === 0) return yield* Effect.fail(new Error("No goals paused by /goal-pause-all to resume."))
+      yield* Effect.forEach(
+        tracked,
+        (entry) =>
+          locks.withLock(Session.ID.make(entry.sessionID))(
+            Effect.gen(function* () {
+              const sessionID = Session.ID.make(entry.sessionID)
+              const goal = yield* read(sessionID)
+              if (!goal || goal.id !== entry.goalID || goal.status !== "paused") return
+              const session = yield* ctx.session.get({ sessionID }).pipe(Effect.option)
+              if (Option.isNone(session)) return
+              const resumed: State = {
+                id: goal.id,
+                objective: goal.objective,
+                status: "active",
+                // The resume continuation is the first round of the new budget.
+                rounds: 1,
+                maxRounds: MAX_ROUNDS,
+                boot: boot(),
+                updatedAt: yield* updatedAt(goal),
+              }
+              yield* ctx.session.synthetic({
+                sessionID,
+                text: continuation(resumed, ["The user resumed the goal."]),
+                metadata: { source: "goal", goalID: resumed.id },
+                delivery: "queue",
+              })
+              yield* write(sessionID, resumed)
+            }),
+          ),
+        { concurrency: 1, discard: true },
+      )
+      yield* ctx.storage.remove(PAUSED_ALL)
     })
 
     const pauseActive = (sessionID: Session.ID, reason: string) =>
@@ -496,6 +577,16 @@ export const Plugin = define({
               : ctx.session.synthetic({ ...message, description: `Goal: ${truncate(text, 120)}` })
             yield* write(input.sessionID, created)
           }).pipe(locks.withLock(input.sessionID), Effect.asVoid),
+      })
+      editor.add({
+        name: "goal-pause-all",
+        description: "pause every active goal across sessions",
+        execute: () => pauseAll().pipe(Effect.asVoid),
+      })
+      editor.add({
+        name: "goal-resume-all",
+        description: "resume goals paused by /goal-pause-all",
+        execute: () => resumeAll().pipe(Effect.asVoid),
       })
     })
   }),
