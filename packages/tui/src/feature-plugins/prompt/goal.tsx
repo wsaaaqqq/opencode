@@ -51,7 +51,7 @@ export function createGoal(context: Plugin.Context, sessionID: Accessor<string |
   return goal
 }
 
-function goalColor(theme: Plugin.Context["theme"], goal: Goal.State) {
+export function goalColor(theme: Pick<Plugin.Context["theme"], "text">, goal: Goal.State) {
   if (goal.status === "paused") return theme.text.feedback.warning.base
   if (goal.status === "complete") return theme.text.feedback.success.base
   return theme.text.muted

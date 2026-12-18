@@ -627,10 +627,14 @@ export function Autocomplete(props: {
         },
       ]
     })
-    const commandNames = new Set<string>()
+    const commandNames = new Set(
+      keymapCommands().flatMap((command) =>
+        command.slash ? [command.slash.name, ...(command.slash.aliases ?? [])] : [],
+      ),
+    )
 
     for (const serverCommand of data.location.command.list(location.current) ?? []) {
-      commandNames.add(serverCommand.name)
+      if (commandNames.has(serverCommand.name)) continue
       results.push({
         display: "/" + serverCommand.name,
         description: serverCommand.description,

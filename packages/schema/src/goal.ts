@@ -30,12 +30,39 @@ export const State = Schema.Struct({
  * plugin publishes in the Session's Location on every write. A Session's goal is its own: children and forks start
  * without one. The schemas are Standard Schemas too, so Promise clients can call it.
  */
+export const Entry = Schema.Struct({
+  sessionID: Schema.String,
+  sessionTitle: Schema.String,
+  projectID: Schema.String,
+  location: Schema.Struct({
+    directory: Schema.String,
+    workspaceID: optional(Schema.String),
+  }),
+  goal: State,
+}).annotate({ identifier: "Goal.Entry" })
+export interface Entry extends Schema.Schema.Type<typeof Entry> {}
+
+export const BatchResult = Schema.Struct({
+  /** Goal IDs changed by the command that returned this snapshot. */
+  changed: Schema.Array(Schema.String),
+  goals: Schema.Array(Entry),
+}).annotate({ identifier: "Goal.BatchResult" })
+export interface BatchResult extends Schema.Schema.Type<typeof BatchResult> {}
+
 export const Definition = Rpc.define({
   id: "opencode.goal",
   methods: {
     get: {
       input: Schema.toStandardSchemaV1(Schema.Struct({ sessionID: Schema.String })),
       output: Schema.toStandardSchemaV1(Schema.NullOr(State)),
+    },
+    pauseAll: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({})),
+      output: Schema.toStandardSchemaV1(BatchResult),
+    },
+    resumeAll: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({})),
+      output: Schema.toStandardSchemaV1(BatchResult),
     },
   },
   events: {

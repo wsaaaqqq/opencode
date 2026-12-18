@@ -65,12 +65,6 @@ export const Plugin = define({
       return Option.getOrUndefined(decodeState(yield* ctx.storage.get(PREFIX + sessionID)))
     })
 
-    const rpc = yield* ctx.rpc
-      .register(Goal.Definition, {
-        get: (input) => read(input.sessionID).pipe(Effect.map((goal) => goal ?? null)),
-      })
-      .pipe(Effect.orDie)
-
     // Clients read the goal through `get` and follow `changed`, so every write publishes the new value.
     const write = Effect.fn("GoalPlugin.write")(function* (sessionID: string, goal: State | undefined) {
       yield* goal ? ctx.storage.set(PREFIX + sessionID, goal) : ctx.storage.remove(PREFIX + sessionID)
@@ -106,41 +100,64 @@ export const Plugin = define({
       return Option.getOrUndefined(decodePausedAll(stored)) ?? []
     })
 
-    const allGoals = Effect.fn("GoalPlugin.allGoals")(function* () {
+    const allGoals: () => Effect.Effect<ReadonlyArray<Goal.Entry>> = Effect.fn("GoalPlugin.allGoals")(function* () {
       const stored = yield* KV.scanAll(ctx.storage, PREFIX, 100)
-      return stored.flatMap((entry) => {
-        const goal = Option.getOrUndefined(decodeState(entry.value))
-        return goal ? [{ sessionID: Session.ID.make(entry.key.slice(PREFIX.length)), goal }] : []
-      })
+      const entries: Array<Goal.Entry | undefined> = yield* Effect.forEach(
+        stored,
+        (entry) =>
+          Effect.gen(function* () {
+            const goal = Option.getOrUndefined(decodeState(entry.value))
+            if (!goal) return
+            const sessionID = Session.ID.make(entry.key.slice(PREFIX.length))
+            const session = yield* ctx.session.get({ sessionID }).pipe(Effect.option)
+            if (Option.isNone(session)) return
+            const info = session.value
+            return {
+              sessionID: String(sessionID),
+              sessionTitle: info.title ?? String(sessionID),
+              projectID: String(info.projectID),
+              location: {
+                directory: String(info.location.directory),
+                ...(info.location.workspaceID === undefined
+                  ? {}
+                  : { workspaceID: String(info.location.workspaceID) }),
+              },
+              goal,
+            } satisfies Goal.Entry
+          }),
+        { concurrency: 1 },
+      )
+      return entries.filter((entry): entry is Goal.Entry => entry !== undefined)
     })
 
-    const pauseAll = Effect.fn("GoalPlugin.pauseAll")(function* () {
+    const pauseAll: () => Effect.Effect<Goal.BatchResult> = Effect.fn("GoalPlugin.pauseAll")(function* () {
       const paused = yield* Effect.forEach(
         yield* allGoals(),
         ({ sessionID, goal }) =>
           goal.status !== "active"
             ? Effect.succeed(undefined)
             : Effect.gen(function* () {
-                const replaced = yield* replace(sessionID, goal, {
+                const replaced = yield* replace(Session.ID.make(sessionID), goal, {
                   ...goal,
                   status: "paused",
                   reason: PAUSED_ALL_REASON,
                   updatedAt: yield* updatedAt(goal),
                 })
-                return replaced ? { sessionID: String(sessionID), goalID: goal.id } : undefined
+                return replaced ? { sessionID, goalID: goal.id } : undefined
               }),
         { concurrency: 1 },
       ).pipe(Effect.map((entries) => entries.filter((entry): entry is PausedAllEntry => entry !== undefined)))
-      if (paused.length === 0) return yield* Effect.fail(new Error("No active goals to pause."))
-      const tracked = new Map((yield* readPausedAll()).map((entry) => [`${entry.sessionID}:${entry.goalID}`, entry]))
-      paused.forEach((entry) => tracked.set(`${entry.sessionID}:${entry.goalID}`, entry))
-      yield* ctx.storage.set(PAUSED_ALL, [...tracked.values()])
+      if (paused.length > 0) {
+        const tracked = new Map((yield* readPausedAll()).map((entry) => [`${entry.sessionID}:${entry.goalID}`, entry]))
+        paused.forEach((entry) => tracked.set(`${entry.sessionID}:${entry.goalID}`, entry))
+        yield* ctx.storage.set(PAUSED_ALL, [...tracked.values()])
+      }
+      return { changed: paused.map((entry) => entry.goalID), goals: yield* allGoals() } satisfies Goal.BatchResult
     })
 
-    const resumeAll = Effect.fn("GoalPlugin.resumeAll")(function* () {
+    const resumeAll: () => Effect.Effect<Goal.BatchResult, unknown> = Effect.fn("GoalPlugin.resumeAll")(function* () {
       const tracked = yield* readPausedAll()
-      if (tracked.length === 0) return yield* Effect.fail(new Error("No goals paused by /goal-pause-all to resume."))
-      yield* Effect.forEach(
+      const resumed = yield* Effect.forEach(
         tracked,
         (entry) =>
           locks.withLock(Session.ID.make(entry.sessionID))(
@@ -150,7 +167,7 @@ export const Plugin = define({
               if (!goal || goal.id !== entry.goalID || goal.status !== "paused") return
               const session = yield* ctx.session.get({ sessionID }).pipe(Effect.option)
               if (Option.isNone(session)) return
-              const resumed: State = {
+              const next: State = {
                 id: goal.id,
                 objective: goal.objective,
                 status: "active",
@@ -162,17 +179,27 @@ export const Plugin = define({
               }
               yield* ctx.session.synthetic({
                 sessionID,
-                text: continuation(resumed, ["The user resumed the goal."]),
-                metadata: { source: "goal", goalID: resumed.id },
+                text: continuation(next, ["The user resumed the goal."]),
+                metadata: { source: "goal", goalID: next.id },
                 delivery: "queue",
               })
-              yield* write(sessionID, resumed)
+              yield* write(sessionID, next)
+              return entry
             }),
           ),
-        { concurrency: 1, discard: true },
-      )
-      yield* ctx.storage.remove(PAUSED_ALL)
+        { concurrency: 1 },
+      ).pipe(Effect.map((entries) => entries.filter((entry): entry is PausedAllEntry => entry !== undefined)))
+      if (tracked.length > 0) yield* ctx.storage.remove(PAUSED_ALL)
+      return { changed: resumed.map((entry) => entry.goalID), goals: yield* allGoals() } satisfies Goal.BatchResult
     })
+
+    const rpc = yield* ctx.rpc
+      .register(Goal.Definition, {
+        get: (input) => read(input.sessionID).pipe(Effect.map((goal) => goal ?? null)),
+        pauseAll: () => pauseAll(),
+        resumeAll: () => resumeAll().pipe(Effect.orDie),
+      })
+      .pipe(Effect.orDie)
 
     const pauseActive = (sessionID: Session.ID, reason: string) =>
       snapshot(sessionID).pipe(
