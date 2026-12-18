@@ -112,9 +112,10 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
     goal: () => Option.getOrUndefined(Schema.decodeUnknownOption(Goal.State)(stored.get(`session:${sessionID}`))),
     changed,
     get: () => handlers.get?.({ sessionID }) ?? Effect.die("the goal RPC was not registered"),
-    command: (text: string) =>
-      Effect.forEach(commands, (definition) =>
-        definition.execute({ sessionID, prompt: { text }, delivery: "steer" }).pipe(Effect.orDie),
+    command: (text: string, name = "goal") =>
+      Effect.forEach(
+        commands.filter((definition) => definition.name === name),
+        (definition) => definition.execute({ sessionID, prompt: { text }, delivery: "steer" }).pipe(Effect.orDie),
       ),
     emit: (type: Execution["type"]) =>
       Queue.offer(events, execution(type)).pipe(Effect.andThen(Effect.yieldNow), Effect.andThen(Effect.yieldNow)),
