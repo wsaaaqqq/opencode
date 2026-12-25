@@ -143,6 +143,24 @@ const insertAssistant = (input: {
       .run()
   })
 
+const insertUser = (input: { sessionID: Session.ID; id: string; seq: number; text: string }) =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    yield* database.db
+      .insert(SessionMessageTable)
+      .values({
+        id: SessionMessage.ID.make(input.id),
+        session_id: input.sessionID,
+        type: "user",
+        seq: input.seq,
+        time_created: input.seq,
+        time_updated: input.seq,
+        data: { text: input.text, time: { created: input.seq } },
+      })
+      .run()
+      .pipe(Effect.orDie)
+  })
+
 const insertIdle = (sessionID: Session.ID, seq: number) =>
   Effect.gen(function* () {
     const database = yield* Database.Service
@@ -256,6 +274,60 @@ describe("SessionStore", () => {
       expect(yield* search("[DRAFT]")).toEqual(["ses_underscore"])
       expect(yield* search("*")).toEqual([])
       expect(yield* search("?")).toEqual([])
+    }),
+  )
+
+  it.effect("fullTextSearchModel on searches metadata and user/assistant message text", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const messageSession = Session.ID.make("ses_message")
+      const titleSession = Session.ID.make("ses_title")
+      const metaSession = Session.ID.make("ses_meta")
+      const wildcardSession = Session.ID.make("ses_wildcard")
+      yield* seedSessions([
+        { id: messageSession, updated: 10, title: "Plain title" },
+        { id: titleSession, updated: 20, title: "Beta 理赔标题" },
+        { id: metaSession, updated: 30, title: "Gamma" },
+        { id: wildcardSession, updated: 40, title: "100% file_name" },
+      ])
+      yield* insertUser({ sessionID: messageSession, id: "msg_u1", seq: 0, text: "中国理赔流程 说明" })
+      yield* insertAssistant({
+        sessionID: messageSession,
+        id: "msg_a1",
+        seq: 1,
+        text: "assistant secretword reply",
+        completed: true,
+      })
+      yield* database.db
+        .update(SessionTable)
+        .set({
+          directory: AbsolutePath.make("/project/nebula"),
+          model: { id: "claude-sonnet", providerID: "anthropic", variant: "high" },
+          agent: Agent.ID.make("build"),
+        })
+        .where(eq(SessionTable.id, metaSession))
+        .run()
+        .pipe(Effect.orDie)
+      const store = yield* SessionStore.Service
+      const search = (text: string, model: "on" | "off" = "on") =>
+        store
+          .list({ search: text, fullTextSearchModel: model })
+          .pipe(Effect.map((sessions) => sessions.map((session) => String(session.id)).toSorted()))
+
+      expect(yield* search("理赔")).toEqual([messageSession, titleSession].toSorted())
+      expect(yield* search("理赔", "off")).toEqual([titleSession])
+      expect(yield* search("secretword")).toEqual([messageSession])
+      expect(yield* search("secretword", "off")).toEqual([])
+      expect(yield* search("中国 流程")).toEqual([messageSession])
+      expect(yield* search("理赔 !标题")).toEqual([messageSession])
+      expect(yield* search("anthropic/claude-sonnet#high")).toEqual([metaSession])
+      expect(yield* search("nebula")).toEqual([metaSession])
+      expect(yield* search("build")).toEqual([metaSession])
+      expect(yield* search("gamma")).toEqual([metaSession])
+      expect(yield* search("file%name")).toEqual([])
+      expect(yield* search("file%name", "off")).toEqual([wildcardSession])
+      expect(yield* search("file_name")).toEqual([wildcardSession])
+      expect(yield* search("plain")).toEqual([messageSession])
     }),
   )
 

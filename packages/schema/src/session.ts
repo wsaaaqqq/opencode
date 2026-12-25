@@ -76,6 +76,10 @@ const ListFilterFields = {
     description: "Session order for the first page. Use desc for newest first or asc for oldest first.",
   }),
   search: Schema.String.pipe(Schema.optional),
+  fullTextSearchModel: Schema.Literals(["on", "off"]).pipe(Schema.optional).annotate({
+    description:
+      "Use full-text search over session metadata and user/assistant message text when on. Defaults to off, where search matches titles only.",
+  }),
   parentID: Schema.Union([
     ID,
     Schema.Null.pipe(

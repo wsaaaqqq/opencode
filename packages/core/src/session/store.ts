@@ -18,10 +18,12 @@ import { SessionInbox } from "./inbox.js"
 import { fromRow } from "./info.js"
 import { LiveText } from "./runner/live-text.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
+import { SessionFullText } from "./full-text.js"
 
 const ListInputBase = {
   workspaceID: Workspace.ID.pipe(Schema.optional),
   search: Schema.String.pipe(Schema.optional),
+  fullTextSearchModel: Schema.Literals(["on", "off"]).pipe(Schema.optional),
   limit: PositiveInt.pipe(Schema.optional),
   order: Schema.Literals(["asc", "desc"]).pipe(Schema.optional),
   parentID: Schema.NullOr(Session.ID).pipe(Schema.optional),
@@ -189,13 +191,26 @@ const layer = Layer.effect(
               : undefined
           conditions.push(root ? or(exact, and(isNull(SessionTable.path), eq(SessionTable.directory, root)))! : exact)
         }
-        if (input.search) conditions.push(sql`${SessionTable.title} GLOB ${titlePattern(input.search)}`)
+        const fullText =
+          input.fullTextSearchModel === "on" && input.search !== undefined && input.search.trim() !== ""
+        if (!fullText && input.search) conditions.push(sql`${SessionTable.title} GLOB ${titlePattern(input.search)}`)
         if (input.parentID !== undefined)
           conditions.push(
             input.parentID === null ? isNull(SessionTable.parent_id) : eq(SessionTable.parent_id, input.parentID),
           )
         if (input.archived !== undefined)
           conditions.push(input.archived ? isNotNull(SessionTable.time_archived) : isNull(SessionTable.time_archived))
+        if (fullText) {
+          const candidates = yield* db
+            .select()
+            .from(SessionTable)
+            .where(conditions.length > 0 ? and(...conditions) : undefined)
+            .all()
+            .pipe(Effect.orDie)
+          const matched = yield* SessionFullText.filter(db, candidates, input.search ?? "")
+          if (matched.length === 0) return []
+          conditions.push(inArray(SessionTable.id, matched.map((session) => session.id)))
+        }
         if (input.anchor) {
           conditions.push(
             order === "asc"

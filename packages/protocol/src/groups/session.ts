@@ -122,6 +122,10 @@ export const SessionsQuery = Schema.Struct({
   search: Session.ListFilter.fields.search.annotateKey({
     description: "Only sessions whose title contains this text, ignoring case. % and _ act as wildcards.",
   }),
+  fullTextSearchModel: Session.ListFilter.fields.fullTextSearchModel.annotateKey({
+    description:
+      "With search: use full-text search over session metadata and user/assistant message text when on. Defaults to off, where search matches titles only.",
+  }),
   archived: Session.ListFilter.fields.archived.annotateKey({
     description:
       "Filter by archive state. Use true to return only archived sessions or false to exclude them. Omit to include both.",

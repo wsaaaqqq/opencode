@@ -9,6 +9,8 @@ import { Session } from "@opencode/core/session"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionStore } from "@opencode/core/session/store"
+import { SessionMessageTable } from "@opencode/core/session/sql"
+import { SessionMessage } from "@opencode/schema/session-message"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Effect, Schema } from "effect"
 import { testEffect } from "./lib/effect"
@@ -49,6 +51,49 @@ describe("Session.list", () => {
       expect([...first.data, ...second.data].map((item) => item.id)).toEqual(expected)
       expect(back.data.map((item) => item.id)).toEqual(expected.slice(0, 2))
       expect(end).toEqual({ data: [], cursor: { previous: undefined, next: undefined } })
+    }),
+  )
+
+  it.effect("carries fullTextSearchModel through cursors", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const session = yield* Session.Service
+      const first = yield* session.create({ location: project, title: "Plain one" })
+      const second = yield* session.create({ location: project, title: "Plain two" })
+      yield* session.create({ location: project, title: "Other" })
+      yield* Effect.forEach(
+        [
+          { sessionID: first.id, id: "msg_list_1", text: "needle in first" },
+          { sessionID: second.id, id: "msg_list_2", text: "needle in second" },
+        ],
+        (row) =>
+          database.db
+            .insert(SessionMessageTable)
+            .values({
+              id: SessionMessage.ID.make(row.id),
+              session_id: row.sessionID,
+              type: "user",
+              seq: 0,
+              time_created: 1,
+              time_updated: 1,
+              data: { text: row.text, time: { created: 1 } },
+            })
+            .run()
+            .pipe(Effect.orDie),
+      )
+      const page = yield* session.list({
+        directory: project.directory,
+        search: "needle",
+        fullTextSearchModel: "on",
+        limit: 1,
+        order: "asc",
+      })
+      expect(page.data).toHaveLength(1)
+      const next = yield* session.list({ cursor: page.cursor.next, limit: 1 })
+      expect(next.data).toHaveLength(1)
+      expect([...page.data, ...next.data].map((item) => item.id).toSorted()).toEqual(
+        [first.id, second.id].toSorted(),
+      )
     }),
   )
 
